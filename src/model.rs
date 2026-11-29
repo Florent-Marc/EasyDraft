@@ -483,8 +483,47 @@ pub struct BackgroundPlan {
     pub rotation_quarters: u8,
 }
 
+/// Cote libre : les points sont fixes dans le repère de la feuille.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ManualDimension {
+    pub start: Point,
+    pub end: Point,
+    pub offset: f32,
+}
+
+impl ManualDimension {
+    pub fn normal(self) -> Point {
+        let length = self.start.distance_to(self.end);
+        Point { x: (self.start.y - self.end.y) / length, y: (self.end.x - self.start.x) / length }
+    }
+
+    pub fn is_valid(self) -> bool {
+        let length = self.start.distance_to(self.end);
+        length.is_finite() && length >= 0.001 && self.offset.is_finite()
+    }
+
+    pub fn offset_at(self, point: Point) -> f32 {
+        let normal = self.normal();
+        (point.x - self.start.x) * normal.x + (point.y - self.start.y) * normal.y
+    }
+
+    pub fn line(self) -> [Point; 2] {
+        let normal = self.normal();
+        [self.start, self.end].map(|point| Point {
+            x: point.x + self.offset * normal.x,
+            y: point.y + self.offset * normal.y,
+        })
+    }
+
+    pub fn label(self) -> String {
+        format!("{:.2} m", self.start.distance_to(self.end))
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Plan {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_dimensions: Vec<ManualDimension>,
     /// Image sous-jacente au plan de situation, facultative et sans effet sur les murs.
     #[serde(default)]
     pub background: Option<BackgroundPlan>,

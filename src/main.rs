@@ -9,7 +9,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Sense, Stroke, 
 use std::path::Path;
 use model::{
     ElectricalAppearance, ElectricalKind, ElectricalSymbol, Opening, OpeningKind, Plan, Point, Stair, Wall,
-    BackgroundPlan, RoomLabelPart, WallEndpoint as WallHandle, WallJoint, DEFAULT_WALL_THICKNESS_M,
+    BackgroundPlan, ManualDimension, RoomLabelPart, WallEndpoint as WallHandle, WallJoint, DEFAULT_WALL_THICKNESS_M,
 };
 
 const GRID_METERS: f32 = 0.5;
@@ -60,6 +60,7 @@ fn draw_logical_link(painter: &Painter, a: Pos2, b: Pos2) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
+    Dimension,
     Wall,
     SelectWall,
     Door,
@@ -157,6 +158,7 @@ fn palette_section(
 
 #[derive(Clone, Copy, Debug)]
 enum DragTarget {
+    Dimension(usize),
     WallStart(usize),
     WallEnd(usize),
     WallBody(usize),
@@ -198,7 +200,7 @@ impl SelectionSet {
             DragTarget::Opening(i) => self.openings.contains(&i),
             DragTarget::Stair(i) => self.stairs.contains(&i),
             DragTarget::Symbol(i) => self.symbols.contains(&i),
-            DragTarget::Group | DragTarget::Joint => false,
+            DragTarget::Group | DragTarget::Joint | DragTarget::Dimension(_) => false,
         }
     }
 
@@ -523,6 +525,8 @@ struct EasyDraft {
     underlay_dimensions: [usize; 2],
     pending_switch: Option<usize>,
     pending_wall: Option<Point>,
+    dimension_points: Vec<Point>,
+    selected_dimension: Option<usize>,
     pending_stair: Option<Point>,
     selected_wall: Option<usize>,
     selected_symbol: Option<usize>,
@@ -566,6 +570,8 @@ impl Default for EasyDraft {
             underlay_dimensions: [1, 1],
             pending_switch: None,
             pending_wall: None,
+            dimension_points: Vec::new(),
+            selected_dimension: None,
             pending_stair: None,
             selected_wall: None,
             selected_symbol: None,
@@ -590,6 +596,24 @@ impl Default for EasyDraft {
 }
 
 /// Cotation de l'axe du mur : trait de cote, lignes d'attache et valeur en metres.
+fn draw_manual_dimension(
+    painter: &Painter, dimension: ManualDimension, to_screen: impl Fn(Point) -> Pos2,
+    color: Color32,
+) {
+    let [a, b] = dimension.line().map(&to_screen);
+    let axis = (b - a).normalized();
+    let normal = Vec2::new(-axis.y, axis.x);
+    let stroke = Stroke::new(1.25_f32, color);
+    painter.line_segment([a, b], stroke);
+    for (origin, end) in [(dimension.start, a), (dimension.end, b)] {
+        painter.line_segment([to_screen(origin), end], stroke);
+        let tick = (axis + normal) * 4.0;
+        painter.line_segment([end - tick, end + tick], stroke);
+    }
+    let at = a.lerp(b, 0.5) - Vec2::new(0.0, 12.0);
+    painter.text(at, Align2::CENTER_CENTER, dimension.label(), FontId::proportional(13.0), color);
+}
+
 fn draw_dimension(painter: &Painter, a: Pos2, b: Pos2, wall_width_px: f32, length_m: f32) {
     let segment = b - a;
     let len = segment.length();
@@ -992,6 +1016,7 @@ impl EasyDraft {
     }
 
     fn clear_selection(&mut self) {
+        self.selected_dimension = None;
         self.selected_handles.clear();
         self.selection = SelectionSet::default();
         self.selected_wall = None;
@@ -1002,6 +1027,7 @@ impl EasyDraft {
     }
 
     fn reset_pending(&mut self) {
+        self.dimension_points.clear();
         self.pending_room_label = None;
         self.pending_wall = None;
         self.pending_stair = None;
@@ -1260,6 +1286,10 @@ impl EasyDraft {
     fn select_tool(&mut self, tool: Tool) {
         self.cancel_drag();
         self.tool = tool;
+        if tool == Tool::Dimension {
+            self.settings.show_dimensions = true;
+            self.status = "Clique sur le premier point de la cote.".into();
+        }
         self.placement_appearance = ElectricalAppearance::General;
         self.reset_pending();
         if matches!(tool, Tool::Outlet | Tool::Appliance | Tool::Switch | Tool::Light | Tool::LinkLighting) {
@@ -1461,8 +1491,30 @@ impl EasyDraft {
         raw.snapped(self.settings.snap_m)
     }
 
+    fn dimension_at(&self, point: Point, ppm: f32) -> Option<usize> {
+        if !self.settings.show_dimensions {
+            return None;
+        }
+        self.plan.manual_dimensions.iter().enumerate().rev().find_map(|(index, &dimension)| {
+            if !dimension.is_valid() { return None; }
+            let [a, b] = dimension.line();
+            let length = a.distance_to(b);
+            let dx = (b.x - a.x) / length;
+            let dy = (b.y - a.y) / length;
+            let t = ((point.x - a.x) * dx + (point.y - a.y) * dy).clamp(0.0, length);
+            let projection = Point { x: a.x + dx * t, y: a.y + dy * t };
+            let label = Point { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 - 12.0 / ppm };
+            let on_label = (label.x - point.x).abs() * ppm <= 30.0
+                && (label.y - point.y).abs() * ppm <= 8.0;
+            (on_label || point.distance_to(projection) * ppm <= 6.0).then_some(index)
+        })
+    }
+
     /// Selectionne d'abord une ouverture, puis une poignee de mur, puis le corps du mur.
     fn drag_target_at(&self, point: Point, ppm: f32) -> Option<DragTarget> {
+        if let Some(index) = self.dimension_at(point, ppm) {
+            return Some(DragTarget::Dimension(index));
+        }
         if self.settings.show_electrical {
             if let Some(index) = self.find_symbol_any(point, ppm) {
                 return Some(DragTarget::Symbol(index));
@@ -1564,6 +1616,10 @@ impl EasyDraft {
         if !matches!(target, DragTarget::Group) {
             self.clear_selection();
             match target {
+                DragTarget::Dimension(index) => {
+                    self.selected_dimension = Some(index);
+                    self.status = "Glisse la cote pour déplacer sa ligne.".into();
+                }
                 DragTarget::Opening(index) => {
                     self.selected_opening = Some(index);
                     self.status = "Glisse l'ouverture le long de son mur".into();
@@ -1766,6 +1822,11 @@ impl EasyDraft {
         let mut updated = drag.original.clone();
 
         let outcome = match target {
+            DragTarget::Dimension(index) => {
+                let dimension = &mut updated.manual_dimensions[index];
+                dimension.offset += dimension.offset_at(cursor) - dimension.offset_at(from);
+                Ok(())
+            }
             DragTarget::Joint => {
                 // Les points choisis avancent ensemble en conservant leurs
                 // positions relatives. Ils ne deviennent lies QUE si le
@@ -1847,6 +1908,8 @@ impl EasyDraft {
         match outcome {
             Ok(()) => {
                 let moved = match target {
+                    DragTarget::Dimension(index) =>
+                        (updated.manual_dimensions[index].offset - drag.original.manual_dimensions[index].offset).abs() > 0.0001,
                     DragTarget::Joint => self.selected_handles.iter().any(|&handle| {
                         match (handle.position(&drag.original), handle.position(&updated)) {
                             (Some(before), Some(after)) => before.distance_to(after) > 0.0001,
@@ -1917,6 +1980,13 @@ impl EasyDraft {
     }
 
     fn select_at(&mut self, point: Point, ppm: f32) {
+        if let Some(index) = self.dimension_at(point, ppm) {
+            self.clear_selection();
+            self.selected_dimension = Some(index);
+            self.sidebar_tab = SidebarTab::Inspecteur;
+            self.status = "Cote sélectionnée. Glisse-la ou modifie ses points dans Objet.".into();
+            return;
+        }
         let clicked = self.cycle_coincident_wall_handle(point, ppm);
         if !clicked.is_empty() {
             self.clear_selection();
@@ -1966,6 +2036,12 @@ impl EasyDraft {
 
     fn delete_selected(&mut self) {
         self.cancel_drag();
+        if let Some(index) = self.selected_dimension.take() {
+            self.snapshot();
+            self.plan.manual_dimensions.remove(index);
+            self.status = "Cote supprimée".into();
+            return;
+        }
         if self.selection.len() > 1 {
             let mut updated = self.plan.clone();
             // Supprimer par indices decroissants pour eviter le decalage des tableaux.
@@ -2099,6 +2175,29 @@ impl EasyDraft {
     }
 
     fn selected_properties(&mut self, ui: &mut egui::Ui) {
+        if let Some(index) = self.selected_dimension {
+            let original = self.plan.manual_dimensions[index];
+            let mut dimension = original;
+            ui.heading("Cote");
+            ui.label(dimension.label());
+            for (label, point) in [("Premier point", &mut dimension.start), ("Second point", &mut dimension.end)] {
+                ui.label(label);
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut point.x).speed(0.01).prefix("X ").suffix(" m"));
+                    ui.add(egui::DragValue::new(&mut point.y).speed(0.01).prefix("Y ").suffix(" m"));
+                });
+            }
+            ui.add(egui::DragValue::new(&mut dimension.offset).speed(0.01)
+                .prefix("Décalage ").suffix(" m"));
+            if dimension != original && dimension.is_valid() {
+                self.snapshot();
+                self.plan.manual_dimensions[index] = dimension;
+            }
+            if ui.button("Supprimer la cote").clicked() {
+                self.delete_selected();
+            }
+            return;
+        }
         if let Some(index) = self.selected_opening {
             if let Some(opening) = self.plan.openings.get(index).cloned() {
                 ui.heading(match opening.kind {
@@ -2651,6 +2750,31 @@ impl EasyDraft {
 
     fn place(&mut self, position: Point, ppm: f32) {
         match self.tool {
+            Tool::Dimension => {
+                if let [start, end] = self.dimension_points[..] {
+                    let mut dimension = ManualDimension { start, end, offset: 0.0 };
+                    dimension.offset = dimension.offset_at(position);
+                    if dimension.is_valid() {
+                        self.snapshot();
+                        self.plan.manual_dimensions.push(dimension);
+                        self.finish_placement();
+                        self.selected_dimension = Some(self.plan.manual_dimensions.len() - 1);
+                        self.status = "Cote posée. Sélectionne-la pour la déplacer ou la modifier.".into();
+                    }
+                } else {
+                    let point = self.snap_point(position, ppm);
+                    if self.dimension_points.first().is_some_and(|p| p.distance_to(point) < 0.001) {
+                        self.status = "Choisis un deuxième point distinct.".into();
+                        return;
+                    }
+                    self.dimension_points.push(point);
+                    self.status = if self.dimension_points.len() == 1 {
+                        "Clique sur le deuxième point."
+                    } else {
+                        "Déplace la souris puis clique pour placer la ligne de cote."
+                    }.into();
+                }
+            }
             Tool::Wall => {
                 if let Some(start) = self.pending_wall.take() {
                     let distance = start.distance_to(position);
@@ -2980,7 +3104,7 @@ impl EasyDraft {
                     // Maj + clic : ne pas reinitialiser les autres sommets.
                 } else {
                 let point = match self.tool {
-                    Tool::SelectWall | Tool::Door | Tool::Window | Tool::Passage | Tool::LinkLighting => world,
+                    Tool::SelectWall | Tool::Dimension | Tool::Door | Tool::Window | Tool::Passage | Tool::LinkLighting => world,
                     Tool::Wall => {
                         let candidate = self.snap_point(world, ppm);
                         if let Some(start) = self.pending_wall {
@@ -3277,6 +3401,38 @@ impl EasyDraft {
 
         } // fin des apercus architecturaux
 
+        if self.settings.show_dimensions {
+            for (index, &dimension) in self.plan.manual_dimensions.iter().enumerate() {
+                if dimension.is_valid() {
+                    let color = if self.selected_dimension == Some(index) {
+                        Color32::from_rgb(26, 102, 212)
+                    } else {
+                        Color32::from_rgb(50, 79, 114)
+                    };
+                    draw_manual_dimension(&painter, dimension, to_screen, color);
+                }
+            }
+        }
+        if self.tool == Tool::Dimension && let Some(cursor) = response.hover_pos() {
+            let point = to_world(cursor);
+            let color = Color32::from_rgb(26, 102, 212);
+            let snap = self.snap_point(point, ppm);
+            match self.dimension_points.as_slice() {
+                [] => { painter.circle_stroke(to_screen(snap), 4.0, Stroke::new(1.5_f32, color)); }
+                &[start] | &[start, _] => {
+                    let end = self.dimension_points.get(1).copied().unwrap_or(snap);
+                    let mut dimension = ManualDimension { start, end, offset: 0.0 };
+                    if dimension.is_valid() {
+                        if self.dimension_points.len() == 2 {
+                            dimension.offset = dimension.offset_at(point);
+                        }
+                        draw_manual_dimension(&painter, dimension, to_screen, color);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         if let Some(pos) = response.hover_pos() {
             let point = to_world(pos);
             painter.text(
@@ -3496,6 +3652,7 @@ impl eframe::App for EasyDraft {
                             ("OUTILS DE DESSIN", &[
                                 (Tool::SelectWall, "Selection / cadre"),
                                 (Tool::Wall, "Mur droit"),
+                                (Tool::Dimension, "Cote entre deux points"),
                              ]),
                             ("CONSTRUCTION", &[
                                 (Tool::Door, "Porte"),
@@ -3617,6 +3774,7 @@ impl eframe::App for EasyDraft {
             ui.heading(match self.tool {
                 Tool::SelectWall => "Selection",
                 Tool::Wall => "Mur",
+                Tool::Dimension => "Cote entre deux points",
                 Tool::Door => "Porte",
                 Tool::Window => "Fenetre",
                 Tool::Passage => "Passage libre",
@@ -4580,6 +4738,33 @@ mod plan_editor_tests {
         assert_eq!(rooms::detect_rooms(&app.plan.walls).len(), 2);
         assert_eq!(app.plan.openings.len(), 1);
         assert_eq!(app.plan.openings[0].kind, OpeningKind::Passage);
+    }
+
+    #[test]
+    fn manual_dimension_is_committed_on_third_click_and_drag_keeps_endpoints_fixed() {
+        let mut app = EasyDraft::default();
+        let start = Point { x: 0.0, y: 0.0 };
+        let end = Point { x: 4.0, y: 0.0 };
+        app.select_tool(Tool::Dimension);
+        app.place(start, 80.0);
+        app.place(start, 80.0);
+        assert_eq!(app.dimension_points.len(), 1);
+        app.place(end, 80.0);
+        assert!(app.plan.manual_dimensions.is_empty());
+        app.place(Point { x: 2.0, y: 1.0 }, 80.0);
+        assert_eq!(app.tool, Tool::SelectWall);
+        app.clear_selection();
+        app.begin_drag(Point { x: 2.0, y: 1.0 }, 80.0);
+        app.update_drag(Point { x: 3.0, y: -1.0 }, 80.0);
+        app.finish_drag();
+        let dimension = app.plan.manual_dimensions[0];
+        assert_eq!(dimension.start, start);
+        assert_eq!(dimension.end, end);
+        assert_eq!(dimension.offset, -1.0);
+        let restored: Plan = serde_json::from_str(&serde_json::to_string(&app.plan).unwrap()).unwrap();
+        assert_eq!(restored.manual_dimensions, vec![dimension]);
+        app.undo();
+        assert_eq!(app.plan.manual_dimensions[0].offset, 1.0);
     }
 
     #[test]

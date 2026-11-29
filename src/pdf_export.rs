@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use eframe::egui;
 
-use crate::model::{BackgroundPlan, ElectricalKind, Opening, OpeningKind, Plan, Point, RoomLabelPart, Stair, Wall};
+use crate::model::{BackgroundPlan, ElectricalKind, ManualDimension, Opening, OpeningKind, Plan, Point, RoomLabelPart, Stair, Wall};
 use crate::rgie_symbols::{self, Primitive};
 
 const PAGE_W: f32 = 842.0; // A4 paysage en points PDF
@@ -82,7 +82,7 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(plan: &Plan, show_electrical: bool) -> Self {
+    fn new(plan: &Plan, show_electrical: bool, show_dimensions: bool) -> Self {
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -112,6 +112,13 @@ impl Canvas {
             if stair.is_valid() {
                 for p in stair.corners() {
                     include(p, 0.3);
+                }
+            }
+        }
+        if show_dimensions {
+            for &dimension in plan.manual_dimensions.iter().filter(|d| d.is_valid()) {
+                for point in dimension.line().into_iter().chain([dimension.start, dimension.end]) {
+                    include(point, 0.45);
                 }
             }
         }
@@ -344,6 +351,26 @@ impl Canvas {
         }
     }
 
+    fn manual_dimension(&mut self, dimension: ManualDimension) {
+        let [a, b] = dimension.line();
+        self.line(a, b, 0.8, DIM);
+        let normal = dimension.normal();
+        let size = 3.0 / self.scale;
+        let tick = Point { x: (normal.x + normal.y) * size, y: (normal.y - normal.x) * size };
+        for (anchor, end) in [(dimension.start, a), (dimension.end, b)] {
+            self.line(anchor, end, 0.6, DIM);
+            self.line(
+                Point { x: end.x - tick.x, y: end.y - tick.y },
+                Point { x: end.x + tick.x, y: end.y + tick.y },
+                0.8, DIM,
+            );
+        }
+        self.centered_text(Point {
+            x: (a.x + b.x) / 2.0,
+            y: (a.y + b.y) / 2.0 - 10.0 / self.scale,
+        }, 10.0, &dimension.label(), DIM);
+    }
+
     fn stair(&mut self, stair: &Stair) {
         if !stair.is_valid() { return; }
         let corners = stair.corners();
@@ -499,7 +526,7 @@ fn build_plan_page(
     preview_ctx: Option<&egui::Context>,
 ) -> Result<(Canvas, Option<PdfBackgroundImage>), String> {
     let image = plan.background.as_ref().map(pdf_background).transpose()?;
-    let mut pdf = Canvas::new(plan, show_electrical);
+    let mut pdf = Canvas::new(plan, show_electrical, show_dimensions);
     pdf.preview = preview_ctx.map(|_| PlanPreview::default());
     // Dessiner le fond de plan raster AVANT les symboles et la geometrie
     // vectorielle ; l'opacity est precomposee dans le JPEG embarque.
@@ -566,6 +593,12 @@ fn build_plan_page(
     }
     if show_electrical {
         pdf.symbols(plan);
+    }
+
+    if show_dimensions {
+        for &dimension in plan.manual_dimensions.iter().filter(|d| d.is_valid()) {
+            pdf.manual_dimension(dimension);
+        }
     }
 
     // Le texte du titre est ajoute en coordonnees de page, sans transformation du plan.
@@ -1299,6 +1332,20 @@ mod tests {
     }
 
     #[test]
+    fn manual_dimension_appears_only_when_dimensions_are_visible() {
+        let mut plan = Plan::default();
+        plan.manual_dimensions.push(ManualDimension {
+            start: Point { x: 0.0, y: 0.0 },
+            end: Point { x: 3.0, y: 4.0 },
+            offset: 1.0,
+        });
+        let (visible, _) = render_plan_page("Plan", &plan, true, false).unwrap();
+        let (hidden, _) = render_plan_page("Plan", &plan, false, false).unwrap();
+        assert!(visible.contains("(5.00 m)"));
+        assert!(!hidden.contains("(5.00 m)"));
+    }
+
+    #[test]
     fn exports_minimal_valid_pdf_structure() {
         let mut plan = Plan::default();
         plan.walls.push(Wall {
@@ -1312,7 +1359,7 @@ mod tests {
             width_m: 0.9,
             steps: 10,
         });
-        let mut canvas = Canvas::new(&plan, true);
+        let mut canvas = Canvas::new(&plan, true, true);
         canvas.wall(0, &plan.walls[0], &[], true);
         canvas.stair(&plan.stairs[0]);
         let pdf = build_pdf_pages(&[canvas.commands]);
